@@ -50,7 +50,7 @@ class ARA2VidDistilledPipeline(A2VidDistilledPipeline):
         num_frames: int,
         frame_rate: float,
         images: list[ImageConditioningInput],
-        audio_path: str,
+        audio_path: str | None,
         ar_video_chunk_size: int,
         ar_history_chunk_count: int | None = None,
         ar_sink_first_chunk: bool = False,
@@ -61,6 +61,7 @@ class ARA2VidDistilledPipeline(A2VidDistilledPipeline):
         ar_rope_max_temporal_index: int | None = None,
         audio_start_time: float = 0.0,
         audio_max_duration: float | None = None,
+        generate_audio: bool = False,
         tiling_config: TilingConfig | None = None,
         enhance_prompt: bool = False,
         stage_mode: DistilledStageMode = "two-stage",
@@ -90,6 +91,7 @@ class ARA2VidDistilledPipeline(A2VidDistilledPipeline):
             audio_path=audio_path,
             audio_start_time=audio_start_time,
             audio_max_duration=audio_max_duration,
+            generate_audio=generate_audio,
             tiling_config=tiling_config,
             enhance_prompt=enhance_prompt,
             stage_mode=stage_mode,
@@ -208,8 +210,13 @@ def main() -> None:
     parser.add_argument(
         "--audio-path",
         type=str,
-        required=True,
-        help="Path to the audio file to condition the video generation.",
+        default=None,
+        help="Path to the audio file to condition the video generation. Required unless --generate-audio is set.",
+    )
+    parser.add_argument(
+        "--generate-audio",
+        action="store_true",
+        help="Generate audio jointly with the video from the prompt instead of conditioning on --audio-path.",
     )
     parser.add_argument(
         "--audio-start-time",
@@ -227,6 +234,8 @@ def main() -> None:
 
     if args.stage_mode == "two-stage" and args.spatial_upsampler_path is None:
         parser.error("--spatial-upsampler-path is required when --stage-mode=two-stage")
+    if args.generate_audio == (args.audio_path is not None):
+        parser.error("Pass exactly one of --audio-path or --generate-audio.")
 
     try:
         stage1_sigmas = _parse_sigmas_arg(args.stage1_sigmas)
@@ -254,6 +263,7 @@ def main() -> None:
         audio_path=args.audio_path,
         audio_start_time=args.audio_start_time,
         audio_max_duration=args.audio_max_duration if args.audio_max_duration is not None else args.num_frames / args.frame_rate,
+        generate_audio=args.generate_audio,
         tiling_config=tiling_config,
         enhance_prompt=args.enhance_prompt,
         stage_mode=args.stage_mode,

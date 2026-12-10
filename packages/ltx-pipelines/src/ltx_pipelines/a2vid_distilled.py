@@ -24,6 +24,7 @@ from ltx_core.guidance.perturbations import (
     PerturbationConfig,
     PerturbationType,
 )
+from ltx_core.model.audio_vae import decode_audio as vae_decode_audio
 from ltx_core.model.audio_vae import encode_audio as vae_encode_audio
 from ltx_core.model.audio_vae import AudioEncoder
 from ltx_core.model.transformer import X0Model
@@ -50,6 +51,7 @@ from ltx_pipelines.utils.helpers import (
     apply_video_channel_condition_to_state,
     cleanup_memory,
     combined_image_conditionings,
+    denoise_audio_video,
     denoise_video_only,
     encode_prompts,
     generate_enhanced_prompt,
@@ -576,7 +578,7 @@ class A2VidDistilledPipeline:
             scale_factors=self.pipeline_components.video_scale_factors,
         ).frames
 
-    def _denoise_video_only_ar(  # noqa: PLR0913
+    def _denoise_ar(  # noqa: PLR0913
         self,
         *,
         output_shape: VideoPixelShape,
@@ -601,7 +603,9 @@ class A2VidDistilledPipeline:
         derive_channel_condition_from_first_chunk: bool = False,
         channel_condition_current_chunk_only: bool = False,
         noise_scale: float = 1.0,
-    ) -> LatentState:
+        generate_audio: bool = False,
+    ) -> tuple[LatentState, LatentState | None]:
+        """Chunk-wise AR denoising. Returns the video state and, when generate_audio, the generated audio state."""
         video_state, video_tools = noise_video_state(
             output_shape=output_shape,
             noiser=noiser,
@@ -617,19 +621,20 @@ class A2VidDistilledPipeline:
             video_tools=video_tools,
             channel_condition=video_channel_condition,
         )
-        audio_state, _ = noise_audio_state(
+        audio_state, audio_tools = noise_audio_state(
             output_shape=output_shape,
             noiser=noiser,
             conditionings=[],
             components=self.pipeline_components,
             dtype=dtype,
             device=self.device,
-            noise_scale=0.0,
+            noise_scale=noise_scale if generate_audio else 0.0,
             initial_latent=initial_audio_latent,
         )
-        audio_state = replace(audio_state, denoise_mask=torch.zeros_like(audio_state.denoise_mask))
+        if not generate_audio:
+            audio_state = replace(audio_state, denoise_mask=torch.zeros_like(audio_state.denoise_mask))
 
-        video_state, _ = autoregressive_euler_denoising_loop(
+        video_state, audio_state = autoregressive_euler_denoising_loop(
             sigmas=sigmas,
             video_state=video_state,
             audio_state=audio_state,
@@ -647,8 +652,10 @@ class A2VidDistilledPipeline:
             first_frame_condition_position=ar_first_frame_condition_position,
             rope_max_temporal_index=ar_rope_max_temporal_index,
         )
-        video_state = video_tools.clear_conditioning(video_state)
-        return video_tools.unpatchify(video_state)
+        video_state = video_tools.unpatchify(video_tools.clear_conditioning(video_state))
+        if not generate_audio:
+            return video_state, None
+        return video_state, audio_tools.unpatchify(audio_tools.clear_conditioning(audio_state))
 
     def _repeat_first_frame_channel_condition_latent(
         self,
@@ -881,9 +888,10 @@ class A2VidDistilledPipeline:
         num_frames: int,
         frame_rate: float,
         images: list[ImageConditioningInput],
-        audio_path: str,
+        audio_path: str | None,
         audio_start_time: float = 0.0,
         audio_max_duration: float | None = None,
+        generate_audio: bool = False,
         tiling_config: TilingConfig | None = None,
         enhance_prompt: bool = False,
         negative_prompt: str = "",
@@ -963,6 +971,13 @@ class A2VidDistilledPipeline:
                 raise ValueError("ar_history_chunk_count must be non-negative.")
         if decode_temporal_prefix_drop_frames < 0:
             raise ValueError("decode_temporal_prefix_drop_frames must be non-negative.")
+        if generate_audio:
+            if audio_path is not None:
+                raise ValueError("audio_path must be None when generate_audio=True; audio comes from the prompt.")
+            if audio_prefix_latent is not None:
+                raise ValueError("audio_prefix_latent is not supported when generate_audio=True.")
+        elif audio_path is None:
+            raise ValueError("audio_path is required unless generate_audio=True.")
 
         assert_resolution(height=height, width=width, is_two_stage=(stage_mode == "two-stage"))
 
@@ -1009,25 +1024,32 @@ class A2VidDistilledPipeline:
             embeddings_processor=fast_modules.embeddings_processor if fast_modules is not None else None,
         )
 
-        decoded_audio = decode_audio_from_file(audio_path, self.device, audio_start_time, audio_max_duration)
-        decoded_audio = ensure_stereo_audio(decoded_audio)
-        if decoded_audio is None:
-            raise ValueError(f"No audio stream found in {audio_path!r}.")
-        audio_encoder = fast_modules.audio_encoder if fast_modules is not None else self.model_ledger.audio_encoder()
-        encoded_audio_latent = vae_encode_audio(decoded_audio, audio_encoder)
-        audio_shape = AudioLatentShape.from_duration(batch=1, duration=num_frames / frame_rate, channels=8, mel_bins=16)
-        encoded_audio_latent = encoded_audio_latent[:, :, : audio_shape.frames]
-        encoded_audio_latent = self._replace_audio_latent_prefix(
-            encoded_audio_latent=encoded_audio_latent,
-            prefix_latent=audio_prefix_latent,
-            prefix_frame_count=audio_prefix_latent_frame_count,
-            prepend_prefix=prepend_audio_prefix_latent,
-            target_frame_count=audio_shape.frames,
-        )
-        self.last_audio_latent = encoded_audio_latent[:1].detach().to("cpu").contiguous()
-        if fast_modules is None:
-            del audio_encoder
-            cleanup_memory()
+        decoded_audio: Audio | None = None
+        encoded_audio_latent: torch.Tensor | None = None
+        if not generate_audio:
+            decoded_audio = decode_audio_from_file(audio_path, self.device, audio_start_time, audio_max_duration)
+            decoded_audio = ensure_stereo_audio(decoded_audio)
+            if decoded_audio is None:
+                raise ValueError(f"No audio stream found in {audio_path!r}.")
+            audio_encoder = (
+                fast_modules.audio_encoder if fast_modules is not None else self.model_ledger.audio_encoder()
+            )
+            encoded_audio_latent = vae_encode_audio(decoded_audio, audio_encoder)
+            audio_shape = AudioLatentShape.from_duration(
+                batch=1, duration=num_frames / frame_rate, channels=8, mel_bins=16
+            )
+            encoded_audio_latent = encoded_audio_latent[:, :, : audio_shape.frames]
+            encoded_audio_latent = self._replace_audio_latent_prefix(
+                encoded_audio_latent=encoded_audio_latent,
+                prefix_latent=audio_prefix_latent,
+                prefix_frame_count=audio_prefix_latent_frame_count,
+                prepend_prefix=prepend_audio_prefix_latent,
+                target_frame_count=audio_shape.frames,
+            )
+            self.last_audio_latent = encoded_audio_latent[:1].detach().to("cpu").contiguous()
+            if fast_modules is None:
+                del audio_encoder
+                cleanup_memory()
 
         video_encoder = fast_modules.video_encoder if fast_modules is not None else self.model_ledger.video_encoder()
         transformer = (
@@ -1104,7 +1126,7 @@ class A2VidDistilledPipeline:
         if inference_behavior == "ar":
             total_video_latent_frames = self._total_video_latent_frames(output_shape)
 
-            video_state = self._denoise_video_only_ar(
+            video_state, generated_audio_state = self._denoise_ar(
                 output_shape=output_shape,
                 conditionings=conditionings,
                 noiser=noiser,
@@ -1127,8 +1149,23 @@ class A2VidDistilledPipeline:
                 and first_frame_channel_condition_latent is None,
                 channel_condition_current_chunk_only=ar_channel_condition_current_chunk_only,
                 noise_scale=stage_1_sigmas[0],
+                generate_audio=generate_audio,
+            )
+        elif generate_audio:
+            video_state, generated_audio_state = denoise_audio_video(
+                output_shape=output_shape,
+                conditionings=conditionings,
+                noiser=noiser,
+                sigmas=stage_1_sigmas,
+                stepper=stepper,
+                denoising_loop_fn=denoising_loop,
+                components=self.pipeline_components,
+                dtype=dtype,
+                device=self.device,
+                video_channel_condition=stage1_video_channel_condition,
             )
         else:
+            generated_audio_state = None
             video_state = denoise_video_only(
                 output_shape=output_shape,
                 conditionings=conditionings,
@@ -1142,6 +1179,11 @@ class A2VidDistilledPipeline:
                 initial_audio_latent=encoded_audio_latent,
                 video_channel_condition=stage1_video_channel_condition,
             )
+
+        if generated_audio_state is not None:
+            # Stage 2 (if any) refines video only, conditioned on the stage-1 audio.
+            encoded_audio_latent = generated_audio_state.latent
+            self.last_audio_latent = encoded_audio_latent[:1].detach().to("cpu").contiguous()
 
         self.last_stage1_video_latent = video_state.latent[:1].detach().to("cpu").contiguous()
 
@@ -1195,7 +1237,7 @@ class A2VidDistilledPipeline:
             if inference_behavior == "ar":
                 stage_2_total_video_latent_frames = self._total_video_latent_frames(stage_2_output_shape)
 
-                video_state = self._denoise_video_only_ar(
+                video_state, _ = self._denoise_ar(
                     output_shape=stage_2_output_shape,
                     conditionings=stage_2_conditionings,
                     noiser=noiser,
@@ -1272,11 +1314,19 @@ class A2VidDistilledPipeline:
                 max_frames=num_frames,
             )
 
-        # Keep the source audio in the final file instead of VAE-decoding it.
-        original_audio = Audio(waveform=decoded_audio.waveform.squeeze(0), sampling_rate=decoded_audio.sampling_rate)
+        if generate_audio:
+            audio_decoder = self.model_ledger.audio_decoder()
+            vocoder = self.model_ledger.vocoder()
+            output_audio = vae_decode_audio(encoded_audio_latent, audio_decoder, vocoder)
+            del audio_decoder, vocoder
+        else:
+            # Keep the source audio in the final file instead of VAE-decoding it.
+            output_audio = Audio(
+                waveform=decoded_audio.waveform.squeeze(0), sampling_rate=decoded_audio.sampling_rate
+            )
         if fast_modules is None:
             cleanup_memory()
-        return decoded_video, original_audio
+        return decoded_video, output_audio
 
 
 @torch.inference_mode()
@@ -1355,8 +1405,13 @@ def main() -> None:
     parser.add_argument(
         "--audio-path",
         type=str,
-        required=True,
-        help="Path to the audio file to condition the video generation.",
+        default=None,
+        help="Path to the audio file to condition the video generation. Required unless --generate-audio is set.",
+    )
+    parser.add_argument(
+        "--generate-audio",
+        action="store_true",
+        help="Generate audio jointly with the video from the prompt instead of conditioning on --audio-path.",
     )
     parser.add_argument(
         "--audio-start-time",
@@ -1373,6 +1428,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.inference_behavior == "ar" and (args.ar_video_chunk_size is None or args.ar_video_chunk_size <= 0):
         parser.error("--ar-video-chunk-size must be a positive integer when --inference-behavior=ar.")
+    if args.generate_audio == (args.audio_path is not None):
+        parser.error("Pass exactly one of --audio-path or --generate-audio.")
     pipeline = A2VidDistilledPipeline(
         distilled_checkpoint_path=args.distilled_checkpoint_path,
         spatial_upsampler_path=args.spatial_upsampler_path,
@@ -1398,6 +1455,7 @@ def main() -> None:
         audio_path=args.audio_path,
         audio_start_time=args.audio_start_time,
         audio_max_duration=args.audio_max_duration if args.audio_max_duration is not None else args.num_frames / args.frame_rate,
+        generate_audio=args.generate_audio,
         inference_behavior=args.inference_behavior,
         ar_video_chunk_size=args.ar_video_chunk_size,
         ar_history_chunk_count=args.ar_history_chunks,

@@ -45,7 +45,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     model.add_argument("--gemma-root", type=Path, required=True)
 
     generation = parser.add_argument_group("generation")
-    generation.add_argument("--audio-path", type=Path, required=True)
+    generation.add_argument(
+        "--audio-path",
+        type=Path,
+        default=None,
+        help="Driving speech audio. Required unless --generate-audio is set.",
+    )
+    generation.add_argument(
+        "--generate-audio",
+        action="store_true",
+        help="Generate speech jointly with the video from --prompt instead of conditioning on --audio-path.",
+    )
     generation.add_argument("--prompt", default=DEFAULT_PROMPT)
     generation.add_argument("--seed", type=int, default=42)
     generation.add_argument("--height", type=int, default=512)
@@ -124,11 +134,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = build_arg_parser().parse_args()
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    if args.generate_audio == (args.audio_path is not None):
+        parser.error("Pass exactly one of --audio-path or --generate-audio.")
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+    if args.generate_audio and args.prompt == DEFAULT_PROMPT:
+        logging.warning(
+            "--generate-audio with the default prompt: it describes motion only, so no speech content is specified. "
+            'Pass --prompt with the spoken line in quotes, e.g. \'She says warmly: "Hey everyone..."\'.'
+        )
 
     pipeline = ARA2VidDistilledPipeline(
         distilled_checkpoint_path=str(args.distilled_checkpoint_path),
@@ -166,9 +184,10 @@ def main() -> None:
             num_frames=args.num_frames,
             frame_rate=args.frame_rate,
             images=images,
-            audio_path=str(args.audio_path),
+            audio_path=None if args.generate_audio else str(args.audio_path),
             audio_start_time=0.0,
             audio_max_duration=args.num_frames / args.frame_rate,
+            generate_audio=args.generate_audio,
             tiling_config=tiling_config,
             enhance_prompt=False,
             stage_mode="one-stage",
