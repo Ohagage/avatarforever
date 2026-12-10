@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, replace
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from itertools import pairwise
 from typing import Literal
 
 import torch
@@ -71,7 +72,7 @@ from ltx_pipelines.utils.media_io import (
     normalize_latent,
     resize_and_center_crop,
 )
-from ltx_pipelines.utils.types import PipelineComponents
+from ltx_pipelines.utils.types import DenoisingFunc, PipelineComponents
 
 device = get_device()
 DistilledStageMode = Literal["one-stage", "two-stage"]
@@ -387,6 +388,27 @@ class A2VidDistilledPipeline:
         processed = embeddings_processor.process_hidden_states(hidden_states, attention_mask)
         return v_context_p, a_context_p, processed.video_encoding, processed.audio_encoding
 
+    def _encode_prompt_schedule(
+        self,
+        *,
+        prompts: list[str],
+        negative_prompt: str | None,
+        fast_modules: _FastA2VidModules | None,
+    ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], tuple[torch.Tensor | None, torch.Tensor | None]]:
+        """Encode every scheduled prompt (plus the optional negative prompt) in one text-encoder pass."""
+        all_prompts = [*prompts, *([negative_prompt] if negative_prompt is not None else [])]
+        if fast_modules is None:
+            outputs = encode_prompts(all_prompts, self.model_ledger)
+        else:
+            outputs = [
+                fast_modules.embeddings_processor.process_hidden_states(*fast_modules.text_encoder.encode(p))
+                for p in all_prompts
+            ]
+        contexts = [(out.video_encoding, out.audio_encoding) for out in outputs]
+        if negative_prompt is None:
+            return contexts, (None, None)
+        return contexts[:-1], contexts[-1]
+
     def _build_video_conditionings(
         self,
         *,
@@ -604,6 +626,7 @@ class A2VidDistilledPipeline:
         channel_condition_current_chunk_only: bool = False,
         noise_scale: float = 1.0,
         generate_audio: bool = False,
+        denoise_fn_builder_for_chunk: Callable[[int, int, int], DenoisingFunc] | None = None,
     ) -> tuple[LatentState, LatentState | None]:
         """Chunk-wise AR denoising. Returns the video state and, when generate_audio, the generated audio state."""
         video_state, video_tools = noise_video_state(
@@ -651,6 +674,7 @@ class A2VidDistilledPipeline:
             first_frame_prefix_condition=ar_first_frame_prefix_condition,
             first_frame_condition_position=ar_first_frame_condition_position,
             rope_max_temporal_index=ar_rope_max_temporal_index,
+            denoise_fn_builder_for_chunk=denoise_fn_builder_for_chunk,
         )
         video_state = video_tools.unpatchify(video_tools.clear_conditioning(video_state))
         if not generate_audio:
@@ -892,6 +916,7 @@ class A2VidDistilledPipeline:
         audio_start_time: float = 0.0,
         audio_max_duration: float | None = None,
         generate_audio: bool = False,
+        prompt_schedule: list[tuple[float, str]] | None = None,
         tiling_config: TilingConfig | None = None,
         enhance_prompt: bool = False,
         negative_prompt: str = "",
@@ -978,6 +1003,16 @@ class A2VidDistilledPipeline:
                 raise ValueError("audio_prefix_latent is not supported when generate_audio=True.")
         elif audio_path is None:
             raise ValueError("audio_path is required unless generate_audio=True.")
+        if prompt_schedule is not None:
+            if inference_behavior != "ar":
+                raise ValueError("prompt_schedule requires inference_behavior='ar'; prompts switch per AR chunk.")
+            if enhance_prompt:
+                raise ValueError("enhance_prompt is not supported with prompt_schedule.")
+            starts = [start for start, _ in prompt_schedule]
+            if not starts or starts[0] != 0 or any(b <= a for a, b in pairwise(starts)):
+                raise ValueError(
+                    f"prompt_schedule start times must begin at 0 and strictly increase, got {starts}."
+                )
 
         assert_resolution(height=height, width=width, is_two_stage=(stage_mode == "two-stage"))
 
@@ -1014,15 +1049,34 @@ class A2VidDistilledPipeline:
             else None
         )
 
-        v_context_p, a_context_p, v_context_n, a_context_n = self._encode_guidance_contexts(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            images=images,
-            enhance_prompt=enhance_prompt,
-            guidance_scale=guidance_scale,
-            text_encoder=fast_modules.text_encoder if fast_modules is not None else None,
-            embeddings_processor=fast_modules.embeddings_processor if fast_modules is not None else None,
-        )
+        schedule_contexts: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None
+        scheduled_prompts = [scheduled_prompt for _, scheduled_prompt in prompt_schedule or ()]
+        if prompt_schedule is None:
+            v_context_p, a_context_p, v_context_n, a_context_n = self._encode_guidance_contexts(
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                images=images,
+                enhance_prompt=enhance_prompt,
+                guidance_scale=guidance_scale,
+                text_encoder=fast_modules.text_encoder if fast_modules is not None else None,
+                embeddings_processor=fast_modules.embeddings_processor if fast_modules is not None else None,
+            )
+        elif fast_modules is None:
+            schedule_contexts, (v_context_n, a_context_n) = self._encode_prompt_schedule(
+                prompts=scheduled_prompts,
+                negative_prompt=negative_prompt if guidance_scale != 1.0 else None,
+                fast_modules=None,
+            )
+            v_context_p, a_context_p = schedule_contexts[0]
+        else:
+            # The text encoder stays resident, so later prompts are encoded at their switch chunk, as in a live stream.
+            first_contexts, (v_context_n, a_context_n) = self._encode_prompt_schedule(
+                prompts=scheduled_prompts[:1],
+                negative_prompt=negative_prompt if guidance_scale != 1.0 else None,
+                fast_modules=fast_modules,
+            )
+            schedule_contexts = [first_contexts[0], *([None] * (len(scheduled_prompts) - 1))]
+            v_context_p, a_context_p = first_contexts[0]
 
         decoded_audio: Audio | None = None
         encoded_audio_latent: torch.Tensor | None = None
@@ -1064,16 +1118,16 @@ class A2VidDistilledPipeline:
             name="stage1_sigmas",
         )
 
-        def make_denoising_func():
+        def make_denoising_func(video_context: torch.Tensor = v_context_p, audio_context: torch.Tensor = a_context_p):
             if guidance_scale == 1.0 and stg_scale == 0.0:
                 return simple_denoising_func(
-                    video_context=v_context_p,
-                    audio_context=a_context_p,
+                    video_context=video_context,
+                    audio_context=audio_context,
                     transformer=transformer,
                 )
             return guided_denoising_func(
-                video_context=v_context_p,
-                audio_context=a_context_p,
+                video_context=video_context,
+                audio_context=audio_context,
                 negative_video_context=v_context_n,
                 negative_audio_context=a_context_n,
                 transformer=transformer,
@@ -1096,6 +1150,35 @@ class A2VidDistilledPipeline:
                 stepper=stepper,
                 denoise_fn=make_denoising_func(),
             )
+
+        scheduled_denoise_fn_builder = None
+        if schedule_contexts is not None:
+            time_scale = self.pipeline_components.video_scale_factors.time
+            schedule_starts = [start for start, _ in prompt_schedule]
+
+            def chunk_seconds(frame_start: int, frame_end: int) -> tuple[float, float]:
+                # Latent 0 is pixel frame 0; latent i >= 1 covers pixel frames (i-1)*t+1 .. i*t.
+                pixel_start = 0 if frame_start == 0 else (frame_start - 1) * time_scale + 1
+                pixel_end = (frame_end - 1) * time_scale
+                return pixel_start / frame_rate, (pixel_end + 1) / frame_rate
+
+            def chunk_prompt_index(frame_start: int, frame_end: int) -> int:
+                # Prompt active at the chunk midpoint, so switches land on the nearest chunk boundary.
+                start_s, end_s = chunk_seconds(frame_start, frame_end)
+                mid_s = (start_s + end_s) / 2
+                return max(i for i, start in enumerate(schedule_starts) if start <= mid_s)
+
+            def scheduled_denoise_fn_builder(chunk_idx: int, frame_start: int, frame_end: int) -> DenoisingFunc:
+                prompt_idx = chunk_prompt_index(frame_start, frame_end)
+                start_s, end_s = chunk_seconds(frame_start, frame_end)
+                logger.info("AR chunk %d (%.2f-%.2fs) -> prompt %d", chunk_idx, start_s, end_s, prompt_idx)
+                if schedule_contexts[prompt_idx] is None:
+                    (schedule_contexts[prompt_idx],), _ = self._encode_prompt_schedule(
+                        prompts=[scheduled_prompts[prompt_idx]],
+                        negative_prompt=None,
+                        fast_modules=fast_modules,
+                    )
+                return make_denoising_func(*schedule_contexts[prompt_idx])
 
         output_shape = VideoPixelShape(
             batch=1,
@@ -1133,6 +1216,7 @@ class A2VidDistilledPipeline:
                 sigmas=stage_1_sigmas,
                 stepper=stepper,
                 denoise_fn_builder=make_denoising_func,
+                denoise_fn_builder_for_chunk=scheduled_denoise_fn_builder,
                 total_video_latent_frames=total_video_latent_frames,
                 ar_video_chunk_size=ar_video_chunk_size,
                 ar_history_chunk_count=ar_history_chunk_count,
@@ -1244,6 +1328,7 @@ class A2VidDistilledPipeline:
                     sigmas=stage_2_sigmas,
                     stepper=stepper,
                     denoise_fn_builder=make_denoising_func,
+                    denoise_fn_builder_for_chunk=scheduled_denoise_fn_builder,
                     total_video_latent_frames=stage_2_total_video_latent_frames,
                     ar_video_chunk_size=ar_video_chunk_size,
                     ar_history_chunk_count=ar_history_chunk_count,

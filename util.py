@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,25 @@ def valid_num_frames(value: str) -> int:
             f"num_frames must be positive and follow 8n+1 (for example 161, 2001, or 8001), got {frames}."
         )
     return frames
+
+
+def load_prompt_schedule(path: Path) -> list[tuple[float, str]]:
+    """Load a JSON list of {"start": seconds, "prompt": text} entries, sorted by start time."""
+    entries = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"{path}: expected a non-empty JSON list of {{'start', 'prompt'}} objects.")
+    schedule: list[tuple[float, str]] = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict) or set(entry) != {"start", "prompt"}:
+            raise ValueError(f"{path}: entry {i} must have exactly the keys 'start' and 'prompt'.")
+        start, prompt = entry["start"], entry["prompt"]
+        if isinstance(start, bool) or not isinstance(start, int | float) or start < 0:
+            raise ValueError(f"{path}: entry {i} 'start' must be a non-negative number of seconds.")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(f"{path}: entry {i} 'prompt' must be a non-empty string.")
+        schedule.append((float(start), prompt))
+    schedule.sort(key=lambda item: item[0])
+    return schedule
 
 
 def build_loras(lora_path: Path | None, strength: float) -> list[LoraPathStrengthAndSDOps]:

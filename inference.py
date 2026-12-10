@@ -14,6 +14,7 @@ from util import (
     build_first_frame_images,
     build_tiling_config,
     encode_first_frame_channel_condition,
+    load_prompt_schedule,
     optional_int,
     resolve_output_path,
     valid_num_frames,
@@ -57,6 +58,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Generate speech jointly with the video from --prompt instead of conditioning on --audio-path.",
     )
     generation.add_argument("--prompt", default=DEFAULT_PROMPT)
+    generation.add_argument(
+        "--prompt-schedule",
+        type=Path,
+        default=None,
+        help='JSON list of {"start": seconds, "prompt": text}; switches prompts per AR chunk. Overrides --prompt.',
+    )
     generation.add_argument("--seed", type=int, default=42)
     generation.add_argument("--height", type=int, default=512)
     generation.add_argument("--width", type=int, default=768)
@@ -138,11 +145,19 @@ def main() -> None:
     args = parser.parse_args()
     if args.generate_audio == (args.audio_path is not None):
         parser.error("Pass exactly one of --audio-path or --generate-audio.")
+    prompt_schedule = None
+    if args.prompt_schedule is not None:
+        try:
+            prompt_schedule = load_prompt_schedule(args.prompt_schedule)
+        except (OSError, ValueError) as exc:
+            parser.error(f"--prompt-schedule: {exc}")
+        if prompt_schedule[0][0] != 0:
+            parser.error("--prompt-schedule: the first entry must start at 0.")
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
-    if args.generate_audio and args.prompt == DEFAULT_PROMPT:
+    if args.generate_audio and prompt_schedule is None and args.prompt == DEFAULT_PROMPT:
         logging.warning(
             "--generate-audio with the default prompt: it describes motion only, so no speech content is specified. "
             'Pass --prompt with the spoken line in quotes, e.g. \'She says warmly: "Hey everyone..."\'.'
@@ -177,7 +192,7 @@ def main() -> None:
     start_time = time.time()
     with torch.inference_mode():
         video, audio = pipeline(
-            prompt=args.prompt,
+            prompt=prompt_schedule[0][1] if prompt_schedule else args.prompt,
             seed=args.seed,
             height=args.height,
             width=args.width,
@@ -188,6 +203,7 @@ def main() -> None:
             audio_start_time=0.0,
             audio_max_duration=args.num_frames / args.frame_rate,
             generate_audio=args.generate_audio,
+            prompt_schedule=prompt_schedule,
             tiling_config=tiling_config,
             enhance_prompt=False,
             stage_mode="one-stage",
