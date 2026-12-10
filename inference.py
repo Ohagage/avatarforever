@@ -10,6 +10,7 @@ import torch
 from ltx_core.model.video_vae import get_video_chunks_number
 from ltx_pipelines import ARA2VidDistilledPipeline
 from ltx_pipelines.utils.media_io import encode_video
+from ltx_pipelines.utils.step_timer import StepTimer, set_step_timer, timed_step
 from util import (
     build_first_frame_images,
     build_tiling_config,
@@ -155,6 +156,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     output = parser.add_argument_group("output")
     output.add_argument("--output-dir", type=Path, default=Path(__file__).resolve().parent / "videos")
     output.add_argument("--output-path", type=Path, default=None)
+    output.add_argument(
+        "--profile-json",
+        type=Path,
+        default=None,
+        help="Write per-step wall time and VRAM (synchronizing CUDA around each step) to this JSON file.",
+    )
     output.add_argument("--video-crf", type=int, default=12, help="x264 CRF (0-51; lower is higher quality).")
     output.add_argument(
         "--video-preset",
@@ -192,25 +199,30 @@ def main() -> None:
             'Pass --prompt with the spoken line in quotes, e.g. \'She says warmly: "Hey everyone..."\'.'
         )
 
-    pipeline = ARA2VidDistilledPipeline(
-        distilled_checkpoint_path=str(args.distilled_checkpoint_path),
-        spatial_upsampler_path=None,
-        gemma_root=str(args.gemma_root),
-        loras=[],
-    )
+    step_timer = StepTimer(torch.device("cuda")) if args.profile_json is not None else None
+    set_step_timer(step_timer)
+
+    with timed_step("set up model builders", "initial"):
+        pipeline = ARA2VidDistilledPipeline(
+            distilled_checkpoint_path=str(args.distilled_checkpoint_path),
+            spatial_upsampler_path=None,
+            gemma_root=str(args.gemma_root),
+            loras=[],
+        )
     images = build_first_frame_images(
         args.first_frame_condition_image_path,
         strength=args.first_frame_image_strength,
         crf=args.first_frame_image_crf,
     )
-    first_frame_channel_condition_latent = encode_first_frame_channel_condition(
-        pipeline,
-        image_path=args.first_frame_condition_image_path,
-        enabled=args.first_frame_channel_condition,
-        height=args.height,
-        width=args.width,
-        crf=args.first_frame_image_crf,
-    )
+    with timed_step("load first-frame image (own VAE encoder)", "initial"):
+        first_frame_channel_condition_latent = encode_first_frame_channel_condition(
+            pipeline,
+            image_path=args.first_frame_condition_image_path,
+            enabled=args.first_frame_channel_condition,
+            height=args.height,
+            width=args.width,
+            crf=args.first_frame_image_crf,
+        )
     derive_channel_condition_from_first_chunk = (
         args.first_frame_channel_condition and first_frame_channel_condition_latent is None
     )
@@ -256,19 +268,38 @@ def main() -> None:
             fast_infer=args.fast_infer,
         )
 
-        encode_video(
-            video=video,
-            fps=args.frame_rate,
-            audio=audio,
-            output_path=str(output_path),
-            video_chunks_number=video_chunks_number,
-            crf=args.video_crf,
-            preset=args.video_preset,
-        )
+        if step_timer is not None:
+            # Decoding is lazy inside encode_video; run it first so VAE decode and mp4 writing are timed apart.
+            with timed_step("decode video (VAE)", "decode"):
+                video = iter(list(video))
+        with timed_step("write mp4 (CPU x264)", "decode"):
+            encode_video(
+                video=video,
+                fps=args.frame_rate,
+                audio=audio,
+                output_path=str(output_path),
+                video_chunks_number=video_chunks_number,
+                crf=args.video_crf,
+                preset=args.video_preset,
+            )
 
     generation_seconds = time.time() - start_time
     logging.info("Generation finished in %.2fs (%d frames).", generation_seconds, args.num_frames)
     logging.info("Saved video to %s", output_path)
+    if step_timer is not None:
+        step_timer.write_json(
+            args.profile_json,
+            num_frames=args.num_frames,
+            frame_rate=args.frame_rate,
+            height=args.height,
+            width=args.width,
+            seed=args.seed,
+            fast_infer=args.fast_infer,
+            history_feature_cache=args.ar_history_feature_cache,
+            prompt_schedule=[{"start": start, "prompt": text} for start, text in prompt_schedule or ()],
+        )
+        set_step_timer(None)
+        logging.info("Saved step profile to %s", args.profile_json)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from ltx_core.components.protocols import DiffusionStepProtocol
 from ltx_core.model.transformer.ar_feature_cache import ARFeatureCache
 from ltx_core.types import LatentState
 from ltx_pipelines.utils.helpers import post_process_latent
+from ltx_pipelines.utils.step_timer import begin_step, end_step
 from ltx_pipelines.utils.types import DenoisingFunc
 
 
@@ -595,10 +596,24 @@ def autoregressive_euler_denoising_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     "Reduce ar_video_chunk_size or disable audio generation for this configuration."
                 )
 
+            chunk_denoise_fn = (
+                denoise_fn_builder_for_chunk(chunk_idx, frame_start, frame_end)
+                if denoise_fn_builder_for_chunk is not None
+                else denoise_fn_builder()
+            )
             video_start = video_prefix_token_count + frame_start * video_tokens_per_frame
             video_end = video_prefix_token_count + frame_end * video_tokens_per_frame
             renoise_this_chunk = chunk_idx in renoise_chunk_indices and (
                 renoise_video_strength > 0 or renoise_audio_strength > 0
+            )
+            chunk_step = begin_step(
+                f"denoise chunk {chunk_idx}",
+                "generation",
+                chunk=chunk_idx,
+                latent_frame_start=frame_start,
+                latent_frame_end=frame_end,
+                cached=history_feature_cache and not renoise_this_chunk,
+                renoise=renoise_this_chunk,
             )
             chunk_history_count = history_chunk_count
             if renoise_this_chunk and renoise_extra_history and history_chunk_count is not None:
@@ -646,11 +661,6 @@ def autoregressive_euler_denoising_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 and first_frame_audio_prefix_latent is not None
                 and chunk_idx > 0
                 and 0 not in selected_chunk_indices
-            )
-            chunk_denoise_fn = (
-                denoise_fn_builder_for_chunk(chunk_idx, frame_start, frame_end)
-                if denoise_fn_builder_for_chunk is not None
-                else denoise_fn_builder()
             )
             # The feature cache assumes history is fixed across steps, which no longer holds while re-noising.
             chunk_feature_cache = ARFeatureCache() if history_feature_cache and not renoise_this_chunk else None
@@ -776,6 +786,7 @@ def autoregressive_euler_denoising_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     prefix_token_count=0,
                     token_count=first_frame_audio_prefix_token_count,
                 )
+            end_step(chunk_step)
     finally:
         progress.close()
 

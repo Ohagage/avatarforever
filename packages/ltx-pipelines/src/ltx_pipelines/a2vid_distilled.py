@@ -72,6 +72,7 @@ from ltx_pipelines.utils.media_io import (
     normalize_latent,
     resize_and_center_crop,
 )
+from ltx_pipelines.utils.step_timer import timed_step
 from ltx_pipelines.utils.types import DenoisingFunc, PipelineComponents
 
 device = get_device()
@@ -294,13 +295,24 @@ class A2VidDistilledPipeline:
             self.clear_fast_cache()
             cached = None
         if cached is None:
+            with timed_step("load text encoder (Gemma 3 12B)", "initial"):
+                text_encoder = self.model_ledger.text_encoder()
+                embeddings_processor = self.model_ledger.gemma_embeddings_processor()
+            with timed_step("load audio encoder", "initial"):
+                audio_encoder = self.model_ledger.audio_encoder()
+            with timed_step("load video encoder", "initial"):
+                video_encoder = self.model_ledger.video_encoder()
+            with timed_step("load transformer (22B)", "initial"):
+                transformer = self.model_ledger.transformer(extra_config=transformer_extra_config)
+            with timed_step("load video decoder", "initial"):
+                video_decoder = self.model_ledger.video_decoder()
             cached = _FastA2VidModules(
-                text_encoder=self.model_ledger.text_encoder(),
-                embeddings_processor=self.model_ledger.gemma_embeddings_processor(),
-                audio_encoder=self.model_ledger.audio_encoder(),
-                video_encoder=self.model_ledger.video_encoder(),
-                transformer=self.model_ledger.transformer(extra_config=transformer_extra_config),
-                video_decoder=self.model_ledger.video_decoder(),
+                text_encoder=text_encoder,
+                embeddings_processor=embeddings_processor,
+                audio_encoder=audio_encoder,
+                video_encoder=video_encoder,
+                transformer=transformer,
+                video_decoder=video_decoder,
                 spatial_upsampler=(
                     self.model_ledger.spatial_upsampler()
                     if stage_mode == "two-stage" and self.model_ledger.spatial_upsampler_path is not None
@@ -1085,19 +1097,21 @@ class A2VidDistilledPipeline:
                 embeddings_processor=fast_modules.embeddings_processor if fast_modules is not None else None,
             )
         elif fast_modules is None:
-            schedule_contexts, (v_context_n, a_context_n) = self._encode_prompt_schedule(
-                prompts=scheduled_prompts,
-                negative_prompt=negative_prompt if guidance_scale != 1.0 else None,
-                fast_modules=None,
-            )
+            with timed_step("load text encoder + encode all prompts", "initial"):
+                schedule_contexts, (v_context_n, a_context_n) = self._encode_prompt_schedule(
+                    prompts=scheduled_prompts,
+                    negative_prompt=negative_prompt if guidance_scale != 1.0 else None,
+                    fast_modules=None,
+                )
             v_context_p, a_context_p = schedule_contexts[0]
         else:
             # The text encoder stays resident, so later prompts are encoded at their switch chunk, as in a live stream.
-            first_contexts, (v_context_n, a_context_n) = self._encode_prompt_schedule(
-                prompts=scheduled_prompts[:1],
-                negative_prompt=negative_prompt if guidance_scale != 1.0 else None,
-                fast_modules=fast_modules,
-            )
+            with timed_step("encode first prompt", "initial", prompt=0):
+                first_contexts, (v_context_n, a_context_n) = self._encode_prompt_schedule(
+                    prompts=scheduled_prompts[:1],
+                    negative_prompt=negative_prompt if guidance_scale != 1.0 else None,
+                    fast_modules=fast_modules,
+                )
             schedule_contexts = [first_contexts[0], *([None] * (len(scheduled_prompts) - 1))]
             v_context_p, a_context_p = first_contexts[0]
 
@@ -1128,12 +1142,14 @@ class A2VidDistilledPipeline:
                 del audio_encoder
                 cleanup_memory()
 
-        video_encoder = fast_modules.video_encoder if fast_modules is not None else self.model_ledger.video_encoder()
-        transformer = (
-            fast_modules.transformer
-            if fast_modules is not None
-            else self.model_ledger.transformer(extra_config=transformer_extra_config)
-        )
+        if fast_modules is not None:
+            video_encoder = fast_modules.video_encoder
+            transformer = fast_modules.transformer
+        else:
+            with timed_step("load video encoder", "initial"):
+                video_encoder = self.model_ledger.video_encoder()
+            with timed_step("load transformer (22B)", "initial"):
+                transformer = self.model_ledger.transformer(extra_config=transformer_extra_config)
         stage_1_sigmas = _resolve_sigmas(
             stage1_sigmas,
             DISTILLED_SIGMA_VALUES,
@@ -1196,11 +1212,12 @@ class A2VidDistilledPipeline:
                 start_s, end_s = chunk_seconds(frame_start, frame_end)
                 logger.info("AR chunk %d (%.2f-%.2fs) -> prompt %d", chunk_idx, start_s, end_s, prompt_idx)
                 if schedule_contexts[prompt_idx] is None:
-                    (schedule_contexts[prompt_idx],), _ = self._encode_prompt_schedule(
-                        prompts=[scheduled_prompts[prompt_idx]],
-                        negative_prompt=None,
-                        fast_modules=fast_modules,
-                    )
+                    with timed_step("replace prompt", "generation", chunk=chunk_idx, prompt=prompt_idx):
+                        (schedule_contexts[prompt_idx],), _ = self._encode_prompt_schedule(
+                            prompts=[scheduled_prompts[prompt_idx]],
+                            negative_prompt=None,
+                            fast_modules=fast_modules,
+                        )
                 return make_denoising_func(*schedule_contexts[prompt_idx])
 
         output_shape = VideoPixelShape(
@@ -1210,20 +1227,21 @@ class A2VidDistilledPipeline:
             height=height // 2 if stage_mode == "two-stage" else height,
             fps=frame_rate,
         )
-        conditionings = self._build_video_conditionings(
-            images=images,
-            video_frame_conditionings=video_frame_conditionings,
-            latent_conditionings=latent_conditionings,
-            global_condition_images=global_condition_images,
-            global_latent_conditionings=global_latent_conditionings,
-            global_condition_position=global_condition_position,
-            global_condition_repeat_to_target_frames=global_condition_repeat_to_target_frames,
-            global_condition_position_mode=global_condition_position_mode,
-            height=output_shape.height,
-            width=output_shape.width,
-            video_encoder=video_encoder,
-            dtype=dtype,
-        )
+        with timed_step("encode first-frame conditioning", "initial"):
+            conditionings = self._build_video_conditionings(
+                images=images,
+                video_frame_conditionings=video_frame_conditionings,
+                latent_conditionings=latent_conditionings,
+                global_condition_images=global_condition_images,
+                global_latent_conditionings=global_latent_conditionings,
+                global_condition_position=global_condition_position,
+                global_condition_repeat_to_target_frames=global_condition_repeat_to_target_frames,
+                global_condition_position_mode=global_condition_position_mode,
+                height=output_shape.height,
+                width=output_shape.width,
+                video_encoder=video_encoder,
+                dtype=dtype,
+            )
         stage1_video_channel_condition = self._repeat_first_frame_channel_condition_latent(
             latent=first_frame_channel_condition_latent,
             output_shape=output_shape,
@@ -1448,9 +1466,11 @@ class A2VidDistilledPipeline:
             )
 
         if generate_audio:
-            audio_decoder = self.model_ledger.audio_decoder()
-            vocoder = self.model_ledger.vocoder()
-            output_audio = vae_decode_audio(encoded_audio_latent, audio_decoder, vocoder)
+            with timed_step("load audio decoder + vocoder", "decode"):
+                audio_decoder = self.model_ledger.audio_decoder()
+                vocoder = self.model_ledger.vocoder()
+            with timed_step("decode audio", "decode"):
+                output_audio = vae_decode_audio(encoded_audio_latent, audio_decoder, vocoder)
             del audio_decoder, vocoder
         else:
             # Keep the source audio in the final file instead of VAE-decoding it.
