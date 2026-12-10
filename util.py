@@ -33,6 +33,13 @@ def valid_num_frames(value: str) -> int:
     return frames
 
 
+def unit_interval(value: str) -> float:
+    number = float(value)
+    if not 0.0 <= number <= 1.0:
+        raise argparse.ArgumentTypeError(f"must be in [0, 1], got {value}.")
+    return number
+
+
 def load_prompt_schedule(path: Path) -> list[tuple[float, str]]:
     """Load a JSON list of {"start": seconds, "prompt": text} entries, sorted by start time."""
     entries = json.loads(path.read_text(encoding="utf-8"))

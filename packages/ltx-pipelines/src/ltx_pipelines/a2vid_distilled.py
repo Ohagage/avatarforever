@@ -64,7 +64,7 @@ from ltx_pipelines.utils.helpers import (
     modality_from_latent_state,
     simple_denoising_func,
 )
-from ltx_pipelines.utils.autoregressive import autoregressive_euler_denoising_loop
+from ltx_pipelines.utils.autoregressive import autoregressive_euler_denoising_loop, build_progressive_chunk_ranges
 from ltx_pipelines.utils.media_io import (
     decode_audio_from_file,
     encode_video,
@@ -627,6 +627,12 @@ class A2VidDistilledPipeline:
         noise_scale: float = 1.0,
         generate_audio: bool = False,
         denoise_fn_builder_for_chunk: Callable[[int, int, int], DenoisingFunc] | None = None,
+        renoise_chunk_indices: frozenset[int] = frozenset(),
+        renoise_video_strength: float = 0.0,
+        renoise_audio_strength: float = 0.0,
+        renoise_extra_history: bool = False,
+        renoise_write_back: bool = True,
+        renoise_generator: torch.Generator | None = None,
     ) -> tuple[LatentState, LatentState | None]:
         """Chunk-wise AR denoising. Returns the video state and, when generate_audio, the generated audio state."""
         video_state, video_tools = noise_video_state(
@@ -675,6 +681,12 @@ class A2VidDistilledPipeline:
             first_frame_condition_position=ar_first_frame_condition_position,
             rope_max_temporal_index=ar_rope_max_temporal_index,
             denoise_fn_builder_for_chunk=denoise_fn_builder_for_chunk,
+            renoise_chunk_indices=renoise_chunk_indices,
+            renoise_video_strength=renoise_video_strength,
+            renoise_audio_strength=renoise_audio_strength,
+            renoise_extra_history=renoise_extra_history,
+            renoise_write_back=renoise_write_back,
+            renoise_generator=renoise_generator,
         )
         video_state = video_tools.unpatchify(video_tools.clear_conditioning(video_state))
         if not generate_audio:
@@ -917,6 +929,10 @@ class A2VidDistilledPipeline:
         audio_max_duration: float | None = None,
         generate_audio: bool = False,
         prompt_schedule: list[tuple[float, str]] | None = None,
+        switch_renoise_video: float = 0.0,
+        switch_renoise_audio: float = 0.0,
+        switch_renoise_extra_history: bool = False,
+        switch_renoise_write_back: bool = True,
         tiling_config: TilingConfig | None = None,
         enhance_prompt: bool = False,
         negative_prompt: str = "",
@@ -1013,6 +1029,13 @@ class A2VidDistilledPipeline:
                 raise ValueError(
                     f"prompt_schedule start times must begin at 0 and strictly increase, got {starts}."
                 )
+        switch_renoise = switch_renoise_video > 0 or switch_renoise_audio > 0
+        if not (0.0 <= switch_renoise_video <= 1.0 and 0.0 <= switch_renoise_audio <= 1.0):
+            raise ValueError("switch_renoise_video and switch_renoise_audio must be in [0, 1].")
+        if switch_renoise and prompt_schedule is None:
+            raise ValueError("switch_renoise_* requires prompt_schedule; it applies at prompt-switch chunks.")
+        if switch_renoise_audio > 0 and not generate_audio:
+            raise ValueError("switch_renoise_audio requires generate_audio=True; input audio is fixed conditioning.")
 
         assert_resolution(height=height, width=width, is_two_stage=(stage_mode == "two-stage"))
 
@@ -1208,6 +1231,25 @@ class A2VidDistilledPipeline:
 
         if inference_behavior == "ar":
             total_video_latent_frames = self._total_video_latent_frames(output_shape)
+            renoise_chunk_indices: frozenset[int] = frozenset()
+            if switch_renoise:
+                chunk_prompts = [
+                    chunk_prompt_index(frame_start, frame_end)
+                    for frame_start, frame_end in build_progressive_chunk_ranges(
+                        total_video_latent_frames, ar_video_chunk_size
+                    )
+                ]
+                renoise_chunk_indices = frozenset(
+                    idx for idx in range(1, len(chunk_prompts)) if chunk_prompts[idx] != chunk_prompts[idx - 1]
+                )
+                logger.info(
+                    "Switch re-noise at chunks %s (video=%.2f, audio=%.2f, extra_history=%s, write_back=%s)",
+                    sorted(renoise_chunk_indices),
+                    switch_renoise_video,
+                    switch_renoise_audio,
+                    switch_renoise_extra_history,
+                    switch_renoise_write_back,
+                )
 
             video_state, generated_audio_state = self._denoise_ar(
                 output_shape=output_shape,
@@ -1234,6 +1276,12 @@ class A2VidDistilledPipeline:
                 channel_condition_current_chunk_only=ar_channel_condition_current_chunk_only,
                 noise_scale=stage_1_sigmas[0],
                 generate_audio=generate_audio,
+                renoise_chunk_indices=renoise_chunk_indices,
+                renoise_video_strength=switch_renoise_video,
+                renoise_audio_strength=switch_renoise_audio,
+                renoise_extra_history=switch_renoise_extra_history,
+                renoise_write_back=switch_renoise_write_back,
+                renoise_generator=generator,
             )
         elif generate_audio:
             video_state, generated_audio_state = denoise_audio_video(

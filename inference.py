@@ -17,6 +17,7 @@ from util import (
     load_prompt_schedule,
     optional_int,
     resolve_output_path,
+    unit_interval,
     valid_num_frames,
 )
 
@@ -63,6 +64,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help='JSON list of {"start": seconds, "prompt": text}; switches prompts per AR chunk. Overrides --prompt.',
+    )
+    generation.add_argument(
+        "--switch-renoise-video",
+        type=unit_interval,
+        default=0.0,
+        help="At each prompt-switch chunk, re-noise the previous chunk's video to this strength (0-1) and redo it.",
+    )
+    generation.add_argument(
+        "--switch-renoise-audio",
+        type=unit_interval,
+        default=0.0,
+        help="Same as --switch-renoise-video for the generated audio. Requires --generate-audio.",
+    )
+    generation.add_argument(
+        "--switch-renoise-extra-history",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="On switch chunks, also keep chunk k-2 as frozen context for the re-noised chunk k-1.",
+    )
+    generation.add_argument(
+        "--switch-renoise-write-back",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep the re-denoised chunk k-1 in the output (--no-... uses it only as context for chunk k).",
     )
     generation.add_argument("--seed", type=int, default=42)
     generation.add_argument("--height", type=int, default=512)
@@ -153,6 +178,10 @@ def main() -> None:
             parser.error(f"--prompt-schedule: {exc}")
         if prompt_schedule[0][0] != 0:
             parser.error("--prompt-schedule: the first entry must start at 0.")
+    if (args.switch_renoise_video > 0 or args.switch_renoise_audio > 0) and prompt_schedule is None:
+        parser.error("--switch-renoise-* requires --prompt-schedule.")
+    if args.switch_renoise_audio > 0 and not args.generate_audio:
+        parser.error("--switch-renoise-audio requires --generate-audio.")
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -204,6 +233,10 @@ def main() -> None:
             audio_max_duration=args.num_frames / args.frame_rate,
             generate_audio=args.generate_audio,
             prompt_schedule=prompt_schedule,
+            switch_renoise_video=args.switch_renoise_video,
+            switch_renoise_audio=args.switch_renoise_audio,
+            switch_renoise_extra_history=args.switch_renoise_extra_history,
+            switch_renoise_write_back=args.switch_renoise_write_back,
             tiling_config=tiling_config,
             enhance_prompt=False,
             stage_mode="one-stage",

@@ -140,7 +140,15 @@ def _select_ar_chunk_state(
     dynamic_prefix_latent: torch.Tensor | None = None,
     dynamic_prefix_positions: torch.Tensor | None = None,
     dynamic_condition_position: Literal["prepend", "append"] = "prepend",
-) -> tuple[LatentState, slice]:
+    renoise_chunk_strengths: dict[int, float] | None = None,
+) -> tuple[LatentState, slice, dict[int, slice]]:
+    """Build the attention window for the current AR chunk.
+
+    Chunks in ``renoise_chunk_strengths`` are re-denoised alongside the current chunk: their denoise mask is the
+    strength, so the model sees timestep strength * sigma. Returns the window state, the current-chunk slice, and
+    the window slice of each re-noised chunk.
+    """
+    renoise_chunk_strengths = renoise_chunk_strengths or {}
     if dynamic_condition_position not in ("prepend", "append"):
         raise ValueError(
             f"dynamic_condition_position must be 'prepend' or 'append', got {dynamic_condition_position!r}."
@@ -153,6 +161,7 @@ def _select_ar_chunk_state(
     position_parts: list[torch.Tensor] = []
 
     current_slice: slice | None = None
+    renoise_slices: dict[int, slice] = {}
     current_offset = 0
     dynamic_condition_token_count = 0
     dynamic_prefix_token_count = 0
@@ -203,9 +212,10 @@ def _select_ar_chunk_state(
         token_start, token_end = chunk_token_ranges[chunk_idx]
         chunk_width = token_end - token_start
         latent_parts.append(state.latent[:, token_start:token_end])
+        is_denoised_chunk = chunk_idx == current_chunk_idx or chunk_idx in renoise_chunk_strengths
         if state.channel_condition is not None:
             chunk_channel_condition = state.channel_condition[:, token_start:token_end]
-            if channel_condition_current_chunk_only and chunk_idx != current_chunk_idx:
+            if channel_condition_current_chunk_only and not is_denoised_chunk:
                 chunk_channel_condition = torch.zeros_like(chunk_channel_condition)
             channel_condition_parts.append(chunk_channel_condition)
         token_indices_parts.append(
@@ -217,6 +227,11 @@ def _select_ar_chunk_state(
         if chunk_idx == current_chunk_idx:
             denoise_mask_parts.append(state.denoise_mask[:, token_start:token_end])
             current_slice = slice(current_offset, current_offset + chunk_width)
+        elif chunk_idx in renoise_chunk_strengths:
+            denoise_mask_parts.append(
+                torch.full_like(state.denoise_mask[:, token_start:token_end], renoise_chunk_strengths[chunk_idx])
+            )
+            renoise_slices[chunk_idx] = slice(current_offset, current_offset + chunk_width)
         else:
             denoise_mask_parts.append(torch.zeros_like(state.denoise_mask[:, token_start:token_end]))
         current_offset += chunk_width
@@ -291,6 +306,7 @@ def _select_ar_chunk_state(
             channel_condition=channel_condition,
         ),
         current_slice,
+        renoise_slices,
     )
 
 
@@ -397,7 +413,34 @@ def _first_frame_audio_token_count(*, total_video_latent_frames: int, total_audi
     return max(1, min(total_audio_steps, math.ceil(total_audio_steps / total_video_latent_frames)))
 
 
-def autoregressive_euler_denoising_loop(
+def _renoise_token_range(
+    latent: torch.Tensor,
+    *,
+    token_range: tuple[int, int],
+    noise_level: float,
+    generator: torch.Generator | None,
+) -> torch.Tensor:
+    """Return a copy of ``latent`` with ``token_range`` moved to the flow-matching point at ``noise_level``."""
+    start, end = token_range
+    clean = latent[:, start:end]
+    noise = torch.randn(clean.shape, device=clean.device, dtype=torch.float32, generator=generator)
+    result = latent.clone()
+    result[:, start:end] = (noise * noise_level + clean.float() * (1 - noise_level)).to(latent.dtype)
+    return result
+
+
+def _blend_mask(denoise_mask: torch.Tensor, renoise_slices: dict[int, slice]) -> torch.Tensor:
+    # Re-noised chunks run a plain SDEdit trajectory at strength * sigma: Euler's dt / sigma update is
+    # scale-invariant, so they must not also be blended back toward their clean latent after each step.
+    if not renoise_slices:
+        return denoise_mask
+    blend_mask = denoise_mask.clone()
+    for window_slice in renoise_slices.values():
+        blend_mask[:, window_slice] = 1
+    return blend_mask
+
+
+def autoregressive_euler_denoising_loop(  # noqa: PLR0912, PLR0913, PLR0915
     *,
     sigmas: torch.Tensor,
     video_state: LatentState,
@@ -419,8 +462,32 @@ def autoregressive_euler_denoising_loop(
     max_generate_video_latent_frames: int | None = None,
     start_chunk_idx: int = 0,
     end_chunk_idx: int | None = None,
+    renoise_chunk_indices: frozenset[int] = frozenset(),
+    renoise_video_strength: float = 0.0,
+    renoise_audio_strength: float = 0.0,
+    renoise_extra_history: bool = False,
+    renoise_write_back: bool = True,
+    renoise_generator: torch.Generator | None = None,
 ) -> tuple[LatentState, LatentState]:
-    """Run chunk-wise prefix-growing denoising for joint video-audio generation."""
+    """Run chunk-wise prefix-growing denoising for joint video-audio generation.
+
+    At each chunk k in ``renoise_chunk_indices`` the previous chunk k-1 is noised to strength * sigma_0 per
+    modality and re-denoised together with chunk k. ``renoise_extra_history`` adds chunk k-2 as frozen context
+    for that chunk. With ``renoise_write_back`` the re-denoised k-1 replaces the original; otherwise it is only
+    context for k and the original is restored afterwards.
+    """
+    for name, strength in (
+        ("renoise_video_strength", renoise_video_strength),
+        ("renoise_audio_strength", renoise_audio_strength),
+    ):
+        if not 0.0 <= strength <= 1.0:
+            raise ValueError(f"{name} must be in [0, 1], got {strength}.")
+    if any(idx < 2 for idx in renoise_chunk_indices):
+        raise ValueError(
+            f"renoise_chunk_indices must be >= 2 so chunk k-1 is not the anchor, got {sorted(renoise_chunk_indices)}."
+        )
+    if renoise_chunk_indices and history_chunk_count is not None and history_chunk_count < 1:
+        raise ValueError("Re-noising the previous chunk requires history_chunk_count >= 1.")
     if first_frame_condition_position not in ("prepend", "append"):
         raise ValueError(
             "first_frame_condition_position must be 'prepend' or 'append', "
@@ -530,12 +597,49 @@ def autoregressive_euler_denoising_loop(
 
             video_start = video_prefix_token_count + frame_start * video_tokens_per_frame
             video_end = video_prefix_token_count + frame_end * video_tokens_per_frame
+            renoise_this_chunk = chunk_idx in renoise_chunk_indices and (
+                renoise_video_strength > 0 or renoise_audio_strength > 0
+            )
+            chunk_history_count = history_chunk_count
+            if renoise_this_chunk and renoise_extra_history and history_chunk_count is not None:
+                chunk_history_count = history_chunk_count + 1
             selected_chunk_indices = select_inference_chunk_indices(
                 current_chunk_idx=chunk_idx,
                 num_chunks=num_chunks,
-                history_chunk_count=history_chunk_count,
+                history_chunk_count=chunk_history_count,
                 sink_first_chunk=sink_first_chunk,
             )
+            video_renoise: dict[int, float] = {}
+            audio_renoise: dict[int, float] = {}
+            original_video_latent: torch.Tensor | None = None
+            original_audio_latent: torch.Tensor | None = None
+            if renoise_this_chunk:
+                history_idx = chunk_idx - 1
+                sigma_0 = float(sigmas[0])
+                if renoise_video_strength > 0:
+                    original_video_latent = video_state.latent
+                    video_state = replace(
+                        video_state,
+                        latent=_renoise_token_range(
+                            video_state.latent,
+                            token_range=video_token_ranges[history_idx],
+                            noise_level=renoise_video_strength * sigma_0,
+                            generator=renoise_generator,
+                        ),
+                    )
+                    video_renoise[history_idx] = renoise_video_strength
+                if renoise_audio_strength > 0:
+                    original_audio_latent = audio_state.latent
+                    audio_state = replace(
+                        audio_state,
+                        latent=_renoise_token_range(
+                            audio_state.latent,
+                            token_range=audio_chunk_ranges[history_idx],
+                            noise_level=renoise_audio_strength * sigma_0,
+                            generator=renoise_generator,
+                        ),
+                    )
+                    audio_renoise[history_idx] = renoise_audio_strength
             use_first_frame_prefix = (
                 first_frame_prefix_condition
                 and first_frame_prefix_latent is not None
@@ -548,10 +652,11 @@ def autoregressive_euler_denoising_loop(
                 if denoise_fn_builder_for_chunk is not None
                 else denoise_fn_builder()
             )
-            chunk_feature_cache = ARFeatureCache() if history_feature_cache else None
+            # The feature cache assumes history is fixed across steps, which no longer holds while re-noising.
+            chunk_feature_cache = ARFeatureCache() if history_feature_cache and not renoise_this_chunk else None
 
             for step_idx, _sigma in enumerate(sigmas[:-1]):
-                current_video_state, current_video_slice = _select_ar_chunk_state(
+                current_video_state, current_video_slice, video_renoise_slices = _select_ar_chunk_state(
                     video_state,
                     chunk_token_ranges=video_token_ranges,
                     selected_chunk_indices=selected_chunk_indices,
@@ -565,8 +670,9 @@ def autoregressive_euler_denoising_loop(
                     dynamic_prefix_latent=first_frame_prefix_latent if use_first_frame_prefix else None,
                     dynamic_prefix_positions=first_frame_prefix_positions if use_first_frame_prefix else None,
                     dynamic_condition_position=first_frame_condition_position,
+                    renoise_chunk_strengths=video_renoise,
                 )
-                current_audio_state, current_audio_slice = _select_ar_chunk_state(
+                current_audio_state, current_audio_slice, audio_renoise_slices = _select_ar_chunk_state(
                     audio_state,
                     chunk_token_ranges=audio_chunk_ranges,
                     selected_chunk_indices=selected_chunk_indices,
@@ -575,7 +681,10 @@ def autoregressive_euler_denoising_loop(
                     dynamic_prefix_latent=first_frame_audio_prefix_latent if use_first_frame_prefix else None,
                     dynamic_prefix_positions=first_frame_audio_prefix_positions if use_first_frame_prefix else None,
                     dynamic_condition_position=first_frame_condition_position,
+                    renoise_chunk_strengths=audio_renoise,
                 )
+                video_blend_mask = _blend_mask(current_video_state.denoise_mask, video_renoise_slices)
+                audio_blend_mask = _blend_mask(current_audio_state.denoise_mask, audio_renoise_slices)
 
                 if chunk_feature_cache is None:
                     denoised_video, denoised_audio = chunk_denoise_fn(
@@ -596,36 +705,55 @@ def autoregressive_euler_denoising_loop(
                     )
                 denoised_video = post_process_latent(
                     denoised_video,
-                    current_video_state.denoise_mask,
+                    video_blend_mask,
                     current_video_state.clean_latent,
                 )
                 denoised_audio = post_process_latent(
                     denoised_audio,
-                    current_audio_state.denoise_mask,
+                    audio_blend_mask,
                     current_audio_state.clean_latent,
                 )
 
                 video_step = stepper.step(current_video_state.latent, denoised_video, sigmas, step_idx)
                 video_step = post_process_latent(
                     video_step,
-                    current_video_state.denoise_mask,
+                    video_blend_mask,
                     current_video_state.clean_latent,
                 )
                 new_video_latent = video_state.latent.clone()
                 new_video_latent[:, video_start:video_end] = video_step[:, current_video_slice]
+                for history_idx, window_slice in video_renoise_slices.items():
+                    token_start, token_end = video_token_ranges[history_idx]
+                    new_video_latent[:, token_start:token_end] = video_step[:, window_slice]
                 video_state = replace(video_state, latent=new_video_latent)
 
                 audio_step = stepper.step(current_audio_state.latent, denoised_audio, sigmas, step_idx)
                 audio_step = post_process_latent(
                     audio_step,
-                    current_audio_state.denoise_mask,
+                    audio_blend_mask,
                     current_audio_state.clean_latent,
                 )
                 new_audio_latent = audio_state.latent.clone()
                 new_audio_latent[:, audio_start:audio_end] = audio_step[:, current_audio_slice]
+                for history_idx, window_slice in audio_renoise_slices.items():
+                    token_start, token_end = audio_chunk_ranges[history_idx]
+                    new_audio_latent[:, token_start:token_end] = audio_step[:, window_slice]
                 audio_state = replace(audio_state, latent=new_audio_latent)
 
                 progress.update(1)
+
+            if not renoise_write_back:
+                history_idx = chunk_idx - 1
+                if original_video_latent is not None:
+                    token_start, token_end = video_token_ranges[history_idx]
+                    restored = video_state.latent.clone()
+                    restored[:, token_start:token_end] = original_video_latent[:, token_start:token_end]
+                    video_state = replace(video_state, latent=restored)
+                if original_audio_latent is not None:
+                    token_start, token_end = audio_chunk_ranges[history_idx]
+                    restored = audio_state.latent.clone()
+                    restored[:, token_start:token_end] = original_audio_latent[:, token_start:token_end]
+                    audio_state = replace(audio_state, latent=restored)
 
             if derive_channel_condition_from_first_chunk and chunk_idx == 0 and video_state.channel_condition is None:
                 video_state = replace(
